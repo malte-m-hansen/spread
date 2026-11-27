@@ -16,6 +16,9 @@
     <!-- No Spread.exe launcher: it is never used (run with 'dotnet Spread.dll') and each unsigned build of it trips Defender's
          'unproven executable' rule whenever Explorer is asked to start it. -->
     <UseAppHost>false</UseAppHost>
+    <!-- One heap thread less and no background GC memory held back: the process is idle most of the time. -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- Claude Code keeps temporary git worktrees (full copies of this project) under .claude\: never compile those. -->
     <DefaultItemExcludes>$(DefaultItemExcludes);.claude/**</DefaultItemExcludes>
   </PropertyGroup>

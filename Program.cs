@@ -95,6 +95,7 @@ internal static class Program
 
         var cfg = Config.Load();
         Log.Configure(cfg);
+        Wallpaper.MaxLongSide = cfg.WallpaperMaxWidth;
         RefreshAutostart();
         var apps = new AppCatalog();
         _ = apps.LoadAsync().ContinueWith(_ => apps.PreloadIcons());

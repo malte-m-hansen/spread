@@ -26,6 +26,7 @@ internal static class CoreTest
         ConfigMergeChecks();
         RestartChecks();
         WallpaperChecks();
+        WallpaperSizeChecks();
         TickRecoveryChecks();
         DpiRectChecks();
         MinimizedPlacementChecks();
@@ -496,7 +497,7 @@ internal static class CoreTest
         Console.WriteLine("Wallpaper cache:");
         var m1 = new RECT { Left = 0, Top = 0, Right = 2560, Bottom = 1440 };
         var m2 = new RECT { Left = 2560, Top = 0, Right = 5120, Bottom = 1440 };   // same size as m1
-        string K(string path, string? mon, RECT r, int pos = 4) => Wallpaper.CacheKey(path, mon, r, pos);
+        string K(string path, string? mon, RECT r, int pos = 4) => Wallpaper.CacheKey(path, mon, r, pos, 0);
         const string idA = @"\\?\DISPLAY#A#1", idB = @"\\?\DISPLAY#B#2";
 
         var d = new ConcurrentDictionary<string, int>();
@@ -521,6 +522,45 @@ internal static class CoreTest
 
         Check("no monitor id (single monitor): the key still tells monitors apart by their rect",
             K(@"C:\w\a.jpg", null, m1) != K(@"C:\w\a.jpg", null, m2));
+    }
+
+    static void WallpaperSizeChecks()
+    {
+        Console.WriteLine("Wallpaper size and dimming:");
+        var t = Wallpaper.TargetSize(10819, 4528, 5120, 2160, 4, 7680, 2160, 0);
+        Check("fill on a 5120x2160 monitor: today's size, no cap", t == (5161, 2159), t.ToString());
+        t = Wallpaper.TargetSize(10819, 4528, 5120, 2160, 4, 7680, 2160, 2560);
+        Check("cap 2560 -> 2560x1071", t == (2560, 1071), t.ToString());
+        t = Wallpaper.TargetSize(1920, 1080, 5120, 2160, 4, 7680, 2160, 0);
+        Check("a picture smaller than the monitor is never upscaled", t == (1920, 1080), t.ToString());
+        t = Wallpaper.TargetSize(4000, 8000, 1000, 500, 4, 1000, 500, 0);
+        Check("portrait picture: width covers the monitor, aspect kept", t == (1000, 2000), t.ToString());
+        t = Wallpaper.TargetSize(4000, 8000, 1000, 500, 4, 1000, 500, 1500);
+        Check("portrait picture with cap: the long side (height) is capped", t == (750, 1500), t.ToString());
+        t = Wallpaper.TargetSize(10000, 4000, 2560, 1440, 5, 7680, 2160, 0);
+        Check("span uses the virtual desktop size", t == (7680, 3072), t.ToString());
+        t = Wallpaper.TargetSize(10000, 4000, 2560, 1440, 4, 7680, 2160, 0);
+        Check("other modes use the monitor size", t == (3600, 1440), t.ToString());
+        t = Wallpaper.TargetSize(10000, 1, 100, 100, 4, 100, 100, 50);
+        Check("never below 1 px", t.w >= 1 && t.h >= 1, t.ToString());
+
+        foreach (int mul in new[] { 0, 1, 148, 255 })
+        {
+            var buf = new byte[] { 0, 1, 2, 255, 255, 255, 255, 0, 10, 100, 200, 77, 128, 127, 3, 9, 250, 251 };
+            var old = (byte[])buf.Clone();
+            for (int i = 0; i + 3 < old.Length; i += 4) { old[i] = (byte)((old[i] * mul) >> 8); old[i + 1] = (byte)((old[i + 1] * mul) >> 8); old[i + 2] = (byte)((old[i + 2] * mul) >> 8); }
+            Wallpaper.Dim(buf, 4, 1, 16, mul);   // 4 px x 1 row, trailing bytes untouched
+            Check($"dim with mul {mul} equals the old formula, alpha untouched", buf.AsSpan().SequenceEqual(old), BitConverter.ToString(buf));
+        }
+        var rows = new byte[3 * 3 * 4]; for (int i = 0; i < rows.Length; i++) rows[i] = (byte)(i * 7);
+        var exp = (byte[])rows.Clone();
+        for (int i = 0; i < exp.Length; i++) if (i % 4 != 3) exp[i] = (byte)((exp[i] * 148) >> 8);
+        Wallpaper.Dim(rows, 3, 3, 12, 148);
+        Check("dim over 3x3 rows", rows.AsSpan().SequenceEqual(exp));
+
+        var m = new RECT { Left = 0, Top = 0, Right = 2560, Bottom = 1440 };
+        Check("cache key differs per cap", Wallpaper.CacheKey("a.jpg", "m", m, 4, 2560) != Wallpaper.CacheKey("a.jpg", "m", m, 4, 0));
+        Check("cache key same cap is stable", Wallpaper.CacheKey("a.jpg", "m", m, 4, 2560) == Wallpaper.CacheKey("a.jpg", "m", m, 4, 2560));
     }
 
     static void TickRecoveryChecks()

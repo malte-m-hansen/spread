@@ -42,6 +42,9 @@ internal static class Wallpaper
     /// has to be composited every frame (full-screen layers are expensive at 5120x2160).</summary>
     public const double Brightness = 0.58;
 
+    /// <summary>Longest side kept for a decoded wallpaper (0 = full size). Set once at start from the config.</summary>
+    internal static volatile int MaxLongSide = 2560;
+
     static readonly Guid ClsidDesktopWallpaper = new("C2CF3110-460E-4fc1-B9D0-8A1C0C9CC4BD");
     static readonly ConcurrentDictionary<string, (DateTime stamp, BitmapSource img)> Images = new();
     static readonly ConcurrentDictionary<string, byte> Loading = new();
@@ -64,9 +67,10 @@ internal static class Wallpaper
             if (path.Length > 0 && File.Exists(path))
             {
                 var stamp = File.GetLastWriteTimeUtc(path);
-                string key = CacheKey(path, monitorId, mon, info.Position);
+                int cap = MaxLongSide;
+                string key = CacheKey(path, monitorId, mon, info.Position, cap);
                 if (Images.TryGetValue(key, out var cached) && cached.stamp == stamp) info.Image = cached.img;
-                else if (Loading.TryAdd(key, 1)) Task.Run(() => Load(key, path, stamp, mon, info.Position));
+                else if (Loading.TryAdd(key, 1)) Task.Run(() => Load(key, path, stamp, mon, info.Position, cap));
             }
         }
         catch (Exception e) { Log.Write("wallpaper lookup: " + e.Message); }
@@ -74,9 +78,42 @@ internal static class Wallpaper
         return info;
     }
 
-    /// <summary>"path|monitor|WxH|position". The monitor is part of the key: two same-size monitors with different pictures must not evict each other.</summary>
-    internal static string CacheKey(string path, string? monitorId, RECT mon, int position) =>
-        $"{path}|{monitorId ?? $"{mon.Left},{mon.Top},{mon.Right},{mon.Bottom}"}|{mon.Width}x{mon.Height}|{position}";
+    /// <summary>"path|monitor|WxH|position|cap". The monitor is part of the key: two same-size monitors with different pictures must not evict each other.
+    /// The cap is part of it so a changed setting never reuses an image of another size.</summary>
+    internal static string CacheKey(string path, string? monitorId, RECT mon, int position, int maxLongSide) =>
+        $"{path}|{monitorId ?? $"{mon.Left},{mon.Top},{mon.Right},{mon.Bottom}"}|{mon.Width}x{mon.Height}|{position}|{maxLongSide}";
+
+    /// <summary>Size to decode to: just enough to cover the target (monitor, or the whole virtual desktop for span), never upscaled,
+    /// and the long side no more than maxLongSide (0 = no cap). Aspect is kept.</summary>
+    internal static (int w, int h) TargetSize(int imgW, int imgH, int monW, int monH, int position, int spanW, int spanH, int maxLongSide)
+    {
+        double tw = monW, th = monH;
+        if (position == 5) { tw = spanW; th = spanH; }
+        int w = Math.Max(1, (int)Math.Round(Math.Min(imgW, Math.Max(tw, th * imgW / (double)imgH))));
+        int h = Math.Max(1, (int)(w * (long)imgH / imgW));
+        if (maxLongSide > 0 && Math.Max(w, h) > maxLongSide)
+        {
+            double s = maxLongSide / (double)Math.Max(w, h);
+            w = Math.Max(1, (int)Math.Round(w * s)); h = Math.Max(1, (int)Math.Round(h * s));
+        }
+        return (w, h);
+    }
+
+    /// <summary>Scales B, G, R of a Bgr32 buffer in place by mul/256 (alpha/pad byte untouched).</summary>
+    internal static unsafe void Dim(Span<byte> px, int w, int h, int stride, int mul)
+    {
+        fixed (byte* p0 = px) { byte* p = p0; Dim(p, w, h, stride, mul); }
+    }
+
+    internal static unsafe void Dim(byte* p, int w, int h, int stride, int mul)
+    {
+        IntPtr basePtr = (IntPtr)p;
+        Parallel.For(0, h, y =>
+        {
+            byte* q = (byte*)basePtr + (long)y * stride;
+            for (int x = 0; x < w; x++, q += 4) { q[0] = (byte)((q[0] * mul) >> 8); q[1] = (byte)((q[1] * mul) >> 8); q[2] = (byte)((q[2] * mul) >> 8); }
+        });
+    }
 
     static string? FindMonitor(IDesktopWallpaper wp, RECT mon)
     {
@@ -91,7 +128,7 @@ internal static class Wallpaper
         return null;   // single monitor / not found: the global wallpaper
     }
 
-    static void Load(string key, string path, DateTime stamp, RECT mon, int position)
+    static unsafe void Load(string key, string path, DateTime stamp, RECT mon, int position, int maxLongSide)
     {
         try
         {
@@ -102,9 +139,7 @@ internal static class Wallpaper
                 iw = frame.PixelWidth; ih = frame.PixelHeight;
             }
             // Decode no larger than needed to cover the target (the span mode covers the whole virtual desktop).
-            double tw = mon.Width, th = mon.Height;
-            if (position == 5) { tw = Native.GetSystemMetrics(78); th = Native.GetSystemMetrics(79); }
-            int decodeW = (int)Math.Min(iw, Math.Max(tw, th * iw / (double)ih));
+            var (decodeW, _) = TargetSize(iw, ih, mon.Width, mon.Height, position, Native.GetSystemMetrics(78), Native.GetSystemMetrics(79), maxLongSide);
 
             using var fs2 = File.OpenRead(path);
             var bi = new BitmapImage();
@@ -115,25 +150,24 @@ internal static class Wallpaper
             bi.EndInit();
             bi.Freeze();
 
-            // opaque copy with RGB scaled by Brightness
+            // one opaque copy (straight into the bitmap's buffer) with RGB scaled by Brightness
             var fc = new FormatConvertedBitmap(bi, PixelFormats.Bgr32, null, 0);
-            int w = fc.PixelWidth, h = fc.PixelHeight, stride = w * 4;
-            var px = new byte[stride * h];
-            fc.CopyPixels(px, stride, 0);
-            int mul = (int)Math.Round(Brightness * 256);
-            Parallel.For(0, h, y =>
+            int w = fc.PixelWidth, h = fc.PixelHeight;
+            var dimmed = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgr32, null);
+            dimmed.Lock();
+            try
             {
-                int o = y * stride;
-                for (int x = 0; x < w; x++)
-                {
-                    int i = o + x * 4;
-                    px[i] = (byte)((px[i] * mul) >> 8); px[i + 1] = (byte)((px[i + 1] * mul) >> 8); px[i + 2] = (byte)((px[i + 2] * mul) >> 8);
-                }
-            });
-            var dimmed = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgr32, null, px, stride);
+                int stride = dimmed.BackBufferStride;
+                fc.CopyPixels(Int32Rect.Empty, dimmed.BackBuffer, stride * h, stride);
+                Dim((byte*)dimmed.BackBuffer, w, h, stride, (int)Math.Round(Brightness * 256));
+                dimmed.AddDirtyRect(new Int32Rect(0, 0, w, h));
+            }
+            finally { dimmed.Unlock(); }
             dimmed.Freeze();
             Images[key] = (stamp, dimmed);
             Evict(Images, key, MaxCached);
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect();   // the transient decode copies are garbage now: give the big blocks back
             Log.Write($"wallpaper cached (dimmed): {iw}x{ih} -> {w}x{h}");
         }
         catch (Exception e) { Log.Write("wallpaper load failed: " + e.Message); }
