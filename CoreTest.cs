@@ -35,8 +35,53 @@ internal static class CoreTest
         AutostartTaskChecks();
         ResultsLayoutChecks();
         AltMenuChecks();
+        SnapshotChecks();
         Console.WriteLine(_fail == 0 ? "CORE TEST PASSED" : $"CORE TEST FAILED ({_fail})");
         return _fail == 0 ? 0 : 1;
+    }
+
+    static void SnapshotChecks()
+    {
+        Console.WriteLine("Snapshot cache budget and capture buffer:");
+        Check("capture period is 20 s", SnapshotCache.PeriodMs == 20000, SnapshotCache.PeriodMs.ToString());
+        Check("sweep every 6th tick", SnapshotCache.SweepEveryTicks == 6, SnapshotCache.SweepEveryTicks.ToString());
+        Check("byte cap is 40 MB, entry cap 24", SnapshotCache.MaxBytes == 40L * 1024 * 1024 && SnapshotCache.MaxEntries == 24);
+
+        static IntPtr K(int i) => new IntPtr(i);
+        const long MB = 1024 * 1024;
+        var e = new System.Collections.Generic.List<(IntPtr, long, long)> { (K(1), 10 * MB, 100), (K(2), 10 * MB, 300), (K(3), 10 * MB, 200) };
+        var d = SnapshotBudget.ToDrop(e, 25 * MB, 24);
+        Check("budget: over bytes drops the oldest first", d.Count == 1 && d[0] == K(1), string.Join(",", d));
+        d = SnapshotBudget.ToDrop(e, 5 * MB, 24);
+        Check("budget: keeps dropping until it fits, newest survives", d.Count == 2 && d[0] == K(1) && d[1] == K(3), string.Join(",", d));
+        d = SnapshotBudget.ToDrop(e, 100 * MB, 2);
+        Check("budget: entry limit drops the oldest", d.Count == 1 && d[0] == K(1), string.Join(",", d));
+        d = SnapshotBudget.ToDrop(e, 100 * MB, 24);
+        Check("budget: within both limits drops nothing", d.Count == 0);
+        d = SnapshotBudget.ToDrop(new[] { (K(7), 90 * MB, 5L) }, 40 * MB, 24);
+        Check("budget: a single oversize entry is kept", d.Count == 0, string.Join(",", d));
+        d = SnapshotBudget.ToDrop(new[] { (K(1), 30 * MB, 1L), (K(2), 90 * MB, 2L) }, 40 * MB, 24);
+        Check("budget: oversize newest is kept, older dropped", d.Count == 1 && d[0] == K(1), string.Join(",", d));
+        var ties = new[] { (K(5), MB, 10L), (K(3), MB, 10L), (K(4), MB, 10L) };
+        var t1 = SnapshotBudget.ToDrop(ties, MB, 24); var t2 = SnapshotBudget.ToDrop(ties.Reverse().ToArray(), MB, 24);
+        Check("budget: ties are deterministic (lowest key first, highest key is the newest)", t1.Count == 2 && t1[0] == K(3) && t1[1] == K(4) && t2.SequenceEqual(t1), string.Join(",", t1) + " / " + string.Join(",", t2));
+
+        Check("buffer plan: reuse when it fits", CaptureBuffer.Plan(1000, 800, 0) == BufferAction.Reuse && CaptureBuffer.Plan(1000, 1000, 99_000) == BufferAction.Reuse);
+        Check("buffer plan: grow when larger or empty", CaptureBuffer.Plan(1000, 1001, 0) == BufferAction.Grow && CaptureBuffer.Plan(0, 10, 0) == BufferAction.Grow);
+        Check("buffer plan: release after 30 s idle, not before", CaptureBuffer.Plan(1000, 0, 30_000) == BufferAction.Release && CaptureBuffer.Plan(1000, 0, 29_999) == BufferAction.Reuse);
+        Check("buffer plan: nothing to release when empty", CaptureBuffer.Plan(0, 0, 99_000) == BufferAction.Reuse);
+
+        using var buf = new CaptureBuffer();
+        IntPtr first, second;
+        using (var l = buf.Lease(200, 100)) { first = l.Scan0; l.Bitmap.SetPixel(1, 1, System.Drawing.Color.White); }
+        using (var l = buf.Lease(200, 100)) { second = l.Scan0; var px = l.Bitmap.GetPixel(1, 1); Check("buffer: a lease starts cleared (no stale pixels)", px.R == 0 && px.G == 0 && px.B == 0, px.ToString()); }
+        Check("buffer: same size lease reuses the same memory", first != IntPtr.Zero && first == second);
+        using (var l = buf.Lease(150, 80)) Check("buffer: a smaller lease reuses it too", l.Scan0 == first);
+        Check("buffer: not released before 30 s idle", !buf.ReleaseIfIdle(Environment.TickCount64 + 29_000) && buf.Capacity > 0);
+        using (var l = buf.Lease(100, 50))
+            Check("buffer: never released while leased", !buf.ReleaseIfIdle(Environment.TickCount64 + 120_000) && buf.Capacity > 0);
+        Check("buffer: released after 30 s idle", buf.ReleaseIfIdle(Environment.TickCount64 + 120_000) && buf.Capacity == 0);
+        using (var l = buf.Lease(300, 300)) Check("buffer: usable again after release", l.Scan0 != IntPtr.Zero && buf.Capacity >= 300 * 3 * 300);
     }
 
     static void ConfigMergeChecks()
