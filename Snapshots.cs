@@ -17,18 +17,21 @@ namespace Spread;
 /// <summary>
 /// DWM cannot preview minimized windows, and the "about to minimize" notification arrives too late to capture them.
 /// So Spread keeps one reduced, in-memory snapshot of the window you are using: refreshed when you switch away from it
-/// and every few seconds while you are active (skipped when idle). When you then minimize it, a recent image exists.
+/// and every ~20 s while you are active (skipped when idle). When you then minimize it, a recent image exists.
 /// Only the foreground window is ever captured; images live in RAM only and are never written to disk.
 /// </summary>
 internal sealed class SnapshotCache
 {
-    const int MaxEntries = 24, MaxLongSide = 1280, PeriodMs = 3000, IdleSkipMs = 8000;
+    internal const int MaxEntries = 24, PeriodMs = 20_000, SweepEveryTicks = 6;
+    internal const long MaxBytes = 40L * 1024 * 1024;
+    const int MaxLongSide = 1280, IdleSkipMs = 8000;
 
     readonly Dictionary<IntPtr, BitmapSource> _map = new();
     readonly Dictionary<IntPtr, long> _when = new();
     readonly Dictionary<IntPtr, string> _outcome = new();   // diagnostics: last result per window, logged when it changes
     int _tickCount;
     readonly object _lock = new();
+    readonly CaptureBuffer _buf = new();
     readonly Config _cfg;
     readonly DispatcherTimer _timer;
     readonly uint _selfPid = (uint)Environment.ProcessId;
@@ -76,6 +79,7 @@ internal sealed class SnapshotCache
 
     void Periodic()
     {
+        _buf.ReleaseIfIdle(Environment.TickCount64);   // give the capture memory back after 30 s without a capture
         if (_overlayVisible()) return;
         var fg = Native.GetForegroundWindow();
         if (fg == IntPtr.Zero) return;
@@ -86,7 +90,7 @@ internal sealed class SnapshotCache
             lock (_lock) if (_map.ContainsKey(fg)) return;
         }
         Request(fg, "tick");
-        if (++_tickCount % 7 == 0) Sweep(fg);   // about every 20 s
+        if (++_tickCount % SweepEveryTicks == 0) Sweep(fg);   // about every 2 minutes
     }
 
     /// <summary>
@@ -219,7 +223,8 @@ internal sealed class SnapshotCache
             cr = Math.Max(0, r.Right - f.Right); cb = Math.Max(0, r.Bottom - f.Bottom);
         }
 
-        using var full = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);   // no alpha: PrintWindow leaves it undefined
+        using var lease = _buf.Lease(r.Width, r.Height);   // reused, cleared 24bpp memory (no alpha: PrintWindow leaves it undefined)
+        var full = lease.Bitmap;
         using (var g = Graphics.FromImage(full))
         {
             IntPtr hdc = g.GetHdc();
@@ -309,11 +314,110 @@ internal sealed class SnapshotCache
     void Prune()
     {
         foreach (var dead in _map.Keys.Where(h => !Native.IsWindow(h)).ToList()) { _map.Remove(dead); _when.Remove(dead); }
-        while (_map.Count > MaxEntries)
+        var entries = _map.Select(kv => (kv.Key, (long)kv.Value.PixelWidth * kv.Value.PixelHeight * ((kv.Value.Format.BitsPerPixel + 7) / 8), _when.TryGetValue(kv.Key, out var w) ? w : 0L)).ToList();
+        foreach (var h in SnapshotBudget.ToDrop(entries, MaxBytes, MaxEntries)) { _map.Remove(h); _when.Remove(h); }
+    }
+}
+
+internal enum BufferAction { Reuse, Grow, Release }
+
+/// <summary>
+/// One reusable unmanaged 24bpp pixel buffer for PrintWindow, so a capture of a big window does not allocate (and free) tens of MB in the
+/// large object heap every time. Grown when a window needs more, freed after 30 s without use.
+/// </summary>
+internal sealed class CaptureBuffer : IDisposable
+{
+    internal const int IdleReleaseMs = 30_000;
+    readonly object _gate = new();
+    IntPtr _mem;
+    long _capacity, _lastUse;
+    bool _leased;
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "RtlZeroMemory")]
+    static extern void ZeroMemory(IntPtr dest, UIntPtr length);
+
+    /// <summary>needed &gt; 0: a lease wants that many bytes. needed == 0: an idle check (idleMs since the last use).</summary>
+    public static BufferAction Plan(long capacity, long needed, long idleMs)
+    {
+        if (needed > 0) return capacity >= needed ? BufferAction.Reuse : BufferAction.Grow;
+        return capacity > 0 && idleMs >= IdleReleaseMs ? BufferAction.Release : BufferAction.Reuse;
+    }
+
+    public long Capacity { get { lock (_gate) return _capacity; } }
+
+    /// <summary>Hands out the buffer, cleared, with a Bitmap over it. Only one lease at a time (the cache captures single flight).</summary>
+    public BufferLease Lease(int width, int height)
+    {
+        int stride = (width * 3 + 3) & ~3;
+        long needed = (long)stride * height;
+        lock (_gate)
         {
-            var oldest = _when.OrderBy(kv => kv.Value).Select(kv => kv.Key).FirstOrDefault(_map.ContainsKey);
-            if (oldest == IntPtr.Zero) oldest = _map.Keys.First();
-            _map.Remove(oldest); _when.Remove(oldest);
+            if (_leased) throw new InvalidOperationException("capture buffer is already leased");
+            if (Plan(_capacity, needed, 0) == BufferAction.Grow)
+            {
+                FreeLocked();
+                long cap = needed + needed / 4;   // headroom so a slightly bigger window does not reallocate
+                _mem = System.Runtime.InteropServices.Marshal.AllocHGlobal((IntPtr)cap);
+                _capacity = cap;
+            }
+            ZeroMemory(_mem, (UIntPtr)(ulong)needed);   // reused memory holds the last window: never let it leak into a blank or partial capture
+            _leased = true;
+            return new BufferLease(this, _mem, new Bitmap(width, height, stride, PixelFormat.Format24bppRgb, _mem));
         }
+    }
+
+    internal void EndLease() { lock (_gate) { _leased = false; _lastUse = Environment.TickCount64; } }
+
+    /// <summary>Frees the memory when it has been idle long enough and is not leased. True if it was freed.</summary>
+    public bool ReleaseIfIdle(long nowMs)
+    {
+        lock (_gate)
+        {
+            if (_leased || Plan(_capacity, 0, nowMs - _lastUse) != BufferAction.Release) return false;
+            FreeLocked();
+            return true;
+        }
+    }
+
+    void FreeLocked()
+    {
+        if (_mem != IntPtr.Zero) System.Runtime.InteropServices.Marshal.FreeHGlobal(_mem);
+        _mem = IntPtr.Zero; _capacity = 0;
+    }
+
+    public void Dispose() { lock (_gate) { if (!_leased) FreeLocked(); } }
+}
+
+internal sealed class BufferLease : IDisposable
+{
+    readonly CaptureBuffer _owner;
+    public IntPtr Scan0 { get; }
+    public Bitmap Bitmap { get; }
+    int _done;
+    internal BufferLease(CaptureBuffer owner, IntPtr scan0, Bitmap bmp) { _owner = owner; Scan0 = scan0; Bitmap = bmp; }
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _done, 1) != 0) return;
+        Bitmap.Dispose();   // GDI+ must be done with the memory before it can be handed out or freed
+        _owner.EndLease();
+    }
+}
+
+/// <summary>Which cached images to drop so the cache fits the entry and byte limits.</summary>
+internal static class SnapshotBudget
+{
+    /// <summary>Oldest first (ties: lower key first) until both limits hold. The newest entry is never dropped, even if it alone is over the cap.</summary>
+    public static IReadOnlyList<IntPtr> ToDrop(IReadOnlyList<(IntPtr key, long bytes, long when)> entries, long maxBytes, int maxEntries)
+    {
+        var drop = new List<IntPtr>();
+        long total = 0;
+        foreach (var e in entries) total += e.bytes;
+        int count = entries.Count;
+        foreach (var e in entries.OrderBy(x => x.when).ThenBy(x => x.key.ToInt64()))
+        {
+            if (count <= 1 || (count <= maxEntries && total <= maxBytes)) break;
+            drop.Add(e.key); total -= e.bytes; count--;
+        }
+        return drop;
     }
 }
