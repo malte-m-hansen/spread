@@ -44,6 +44,7 @@ internal static class Program
         if (args.Contains("--log-test")) return LogTest.Run();
         if (args.Contains("--core-test")) return CoreTest.Run();
         if (args.Contains("--dpi-test")) return DpiTest.Run();
+        if (args.Contains("--capture-buffer-test")) return CaptureBufferTest.Run();
         if (args.Contains("--autostart-task-test")) return AutostartTaskTest.Run();
         if (args.Contains("--bar-test")) { int f = WidgetTest.Offline(); Console.WriteLine(f == 0 ? "BAR TEST PASSED" : $"BAR TEST FAILED ({f})"); return f == 0 ? 0 : 1; }
         if (args.Contains("--dock-test")) return DockTest.Run(args);

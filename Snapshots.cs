@@ -421,3 +421,58 @@ internal static class SnapshotBudget
         return drop;
     }
 }
+
+/// <summary>
+/// `--capture-buffer-test` (local only, not part of CI): PrintWindow into a bitmap over the reusable <see cref="CaptureBuffer"/> on a window this test creates
+/// itself (off screen, red, closed again). Your own windows are never captured.
+/// </summary>
+internal static class CaptureBufferTest
+{
+    static int _fail;
+    static void Check(string name, bool ok, string detail = "") { Console.WriteLine($"  {(ok ? "ok  " : "FAIL")} {name}{(ok ? "" : "  " + detail)}"); if (!ok) _fail++; }
+
+    public static int Run()
+    {
+        Console.WriteLine("Capture buffer with a real window (own, off screen):");
+        using var form = new System.Windows.Forms.Form
+        {
+            FormBorderStyle = System.Windows.Forms.FormBorderStyle.None, StartPosition = System.Windows.Forms.FormStartPosition.Manual,
+            Location = new System.Drawing.Point(-20000, -20000), Size = new System.Drawing.Size(320, 200), BackColor = System.Drawing.Color.FromArgb(255, 200, 30, 40),
+            ShowInTaskbar = false
+        };
+        form.Show(); System.Windows.Forms.Application.DoEvents();
+        // an off-screen window that has never painted gives a black PW_RENDERFULLCONTENT capture even into an ordinary bitmap: let it paint first
+        form.Refresh(); System.Windows.Forms.Application.DoEvents(); System.Threading.Thread.Sleep(300); System.Windows.Forms.Application.DoEvents();
+        using (var warm = new System.Drawing.Bitmap(320, 200, System.Drawing.Imaging.PixelFormat.Format24bppRgb))   // the first capture of such a window is black: throw it away
+        using (var g = System.Drawing.Graphics.FromImage(warm)) { IntPtr hdc = g.GetHdc(); try { Native.PrintWindow(form.Handle, hdc, 0x2); } finally { g.ReleaseHdc(hdc); } }
+        System.Threading.Thread.Sleep(200); System.Windows.Forms.Application.DoEvents();
+        using (var plain = new System.Drawing.Bitmap(320, 200, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+        {
+            using (var g = System.Drawing.Graphics.FromImage(plain)) { IntPtr hdc = g.GetHdc(); try { Native.PrintWindow(form.Handle, hdc, 0x2); } finally { g.ReleaseHdc(hdc); } }
+            var cp = plain.GetPixel(160, 100);
+            Check("control: an ordinary bitmap gets the colour too (the test window can be captured)", Math.Abs(cp.R - 200) < 3 && Math.Abs(cp.G - 30) < 3, cp.ToString());
+        }
+        using var buf = new CaptureBuffer();
+        IntPtr first;
+        using (var lease = buf.Lease(320, 200))
+        {
+            first = lease.Scan0;
+            using (var g = System.Drawing.Graphics.FromImage(lease.Bitmap))
+            {
+                IntPtr hdc = g.GetHdc();
+                try { Check("PrintWindow draws into the leased bitmap", Native.PrintWindow(form.Handle, hdc, 0x2)); }
+                finally { g.ReleaseHdc(hdc); }
+            }
+            var px = lease.Bitmap.GetPixel(160, 100);
+            Check("the window's colour is in the buffer", Math.Abs(px.R - 200) < 3 && Math.Abs(px.G - 30) < 3 && Math.Abs(px.B - 40) < 3, px.ToString());
+        }
+        using (var lease = buf.Lease(320, 200))
+        {
+            Check("the next lease is the same memory", lease.Scan0 == first);
+            var px = lease.Bitmap.GetPixel(160, 100);
+            Check("and it starts cleared (no pixels of the last window)", px.R == 0 && px.G == 0 && px.B == 0, px.ToString());
+        }
+        Console.WriteLine(_fail == 0 ? "CAPTURE BUFFER TEST PASSED" : $"CAPTURE BUFFER TEST FAILED ({_fail})");
+        return _fail == 0 ? 0 : 1;
+    }
+}
