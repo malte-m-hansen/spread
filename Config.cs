@@ -102,6 +102,8 @@ internal sealed class Config
     public int Version { get; set; }
     /// <summary>0 = the wallpaper backdrop appears instantly; above 0 (default) it fades in during the first part of the animation (feels more fluent).</summary>
     public int BackdropFadeMs { get; set; } = 120;
+    /// <summary>Longest side (pixels) of the wallpaper kept for the overview; the overview scales it to the screen. 0 = full size.</summary>
+    public int WallpaperMaxWidth { get; set; } = 2560;
     /// <summary>The always-visible GNOME-style top bar (reserves screen space).</summary>
     public bool TopBar { get; set; } = true;
     /// <summary>Top bar height in DIPs.</summary>
