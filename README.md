@@ -107,6 +107,7 @@ Some useful settings:
 | `Search.Everything.Enabled` | `true` | Search files through Everything |
 | `WeatherLocation` | Copenhagen | Name, latitude and longitude for the weather widget |
 | `LogLevel` | `normal` | `normal`, `verbose` or `off` |
+| `WallpaperMaxWidth` | `2560` | Longest side (pixels) of the wallpaper kept for the overview. It is shown dimmed and scaled to the screen, so a smaller copy saves memory (about 11 MB instead of 45 MB on a 5120 px screen) and looks a little softer; `0` keeps full size |
 
 The Jira and GitHub widgets are off by default. Set `Atlassian.Enabled` or `GitHub.Enabled` to `true` in the config, restart Spread, and fill in your site, board or organisation in the widget's own panel in the top bar. The Atlassian API token is stored in Windows Credential Manager, never in the config file; GitHub uses your existing `gh` login.
 
@@ -135,6 +136,8 @@ dotnet bin\out\Spread.dll --core-test
 ```
 
 Offline test switches: `--core-test`, `--layout-test`, `--search-test`, `--dock-test`, `--bar-test`, `--toast-test`, `--log-test`, `--atlassian-test`, `--github-test`, `--dpi-test`. `--autostart-task-test` creates and removes a throw-away Task Scheduler task to check the logon task; it is only run by hand, never in the build. Adding `--live` to the Atlassian, GitHub, search or dock tests also runs a few real, read-only queries.
+
+`powershell -File tools\perf-probe.ps1` measures a running Spread (memory, idle CPU, wake-ups per second) without changing anything; leave the PC alone while it samples.
 
 `node tools\parity.js bin\out\Spread.dll` compares the `gnome` layout with GNOME Shell's own layout code.
 
