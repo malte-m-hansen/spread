@@ -91,7 +91,7 @@ internal static class Wallpaper
         if (position == 5) { tw = spanW; th = spanH; }
         int w = Math.Max(1, (int)Math.Round(Math.Min(imgW, Math.Max(tw, th * imgW / (double)imgH))));
         int h = Math.Max(1, (int)(w * (long)imgH / imgW));
-        if (maxLongSide > 0 && Math.Max(w, h) > maxLongSide)
+        if (maxLongSide > 0 && position != 5 && Math.Max(w, h) > maxLongSide)   // span: each monitor shows a slice, a cap would upscale it
         {
             double s = maxLongSide / (double)Math.Max(w, h);
             w = Math.Max(1, (int)Math.Round(w * s)); h = Math.Max(1, (int)Math.Round(h * s));
@@ -166,8 +166,6 @@ internal static class Wallpaper
             dimmed.Freeze();
             Images[key] = (stamp, dimmed);
             Evict(Images, key, MaxCached);
-            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-            GC.Collect();   // the transient decode copies are garbage now: give the big blocks back
             Log.Write($"wallpaper cached (dimmed): {iw}x{ih} -> {w}x{h}");
         }
         catch (Exception e) { Log.Write("wallpaper load failed: " + e.Message); }

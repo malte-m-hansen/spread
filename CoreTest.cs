@@ -100,8 +100,11 @@ internal static class CoreTest
         Check("Distance 0 means inside the 1 px zone", HotEdgeGeometry.Distance(EdgeKind.Bottom, At(-1, 1079), mon) == 0 && HotEdgeGeometry.InZone(EdgeKind.Bottom, At(-1, 1079), mon, 1)
             && HotEdgeGeometry.Distance(EdgeKind.Bottom, At(-1, 1078), mon) == 1 && !HotEdgeGeometry.InZone(EdgeKind.Bottom, At(-1, 1078), mon, 1));
 
-        Check("NextPollMs: far 50, mid 10, near 4 (boundaries)", HotEdgeGeometry.NextPollMs(181, 60) == 50 && HotEdgeGeometry.NextPollMs(180, 60) == 10 && HotEdgeGeometry.NextPollMs(61, 60) == 10
-            && HotEdgeGeometry.NextPollMs(60, 60) == 4 && HotEdgeGeometry.NextPollMs(0, 60) == 4 && HotEdgeGeometry.NextPollMs(int.MaxValue, 60) == 50);
+        Check("NextPollMs: on the edge 4, near 8, mid 16, far 50 (boundaries)", HotEdgeGeometry.NextPollMs(0, 60) == 4 && HotEdgeGeometry.NextPollMs(1, 60) == 8 && HotEdgeGeometry.NextPollMs(60, 60) == 8
+            && HotEdgeGeometry.NextPollMs(61, 60) == 16 && HotEdgeGeometry.NextPollMs(180, 60) == 16 && HotEdgeGeometry.NextPollMs(181, 60) == 50 && HotEdgeGeometry.NextPollMs(int.MaxValue, 60) == 50);
+        Check("RawWanted: raw input is on in the mid band (3x near), off beyond", HotEdgeGeometry.RawWanted(0, 60) && HotEdgeGeometry.RawWanted(61, 60) && HotEdgeGeometry.RawWanted(180, 60)
+            && !HotEdgeGeometry.RawWanted(181, 60) && !HotEdgeGeometry.RawWanted(int.MaxValue, 60));
+        Check("RawFailedAfter: a good registration clears the failure, a bad one sets it", !HotEdgeGeometry.RawFailedAfter(true, true) && HotEdgeGeometry.RawFailedAfter(false, false) && HotEdgeGeometry.RawFailedAfter(false, true) && !HotEdgeGeometry.RawFailedAfter(true, false));
 
         bool pushOk = true; string pd = "";
         foreach (var name in names)
@@ -137,14 +140,14 @@ internal static class CoreTest
 
     static void SnapshotChecks()
     {
-        Console.WriteLine("Snapshot cache budget and capture buffer:");
+        Console.WriteLine("Snapshot cache budget and cadence:");
         Check("capture period is 20 s", SnapshotCache.PeriodMs == 20000, SnapshotCache.PeriodMs.ToString());
         Check("sweep every 6th tick", SnapshotCache.SweepEveryTicks == 6, SnapshotCache.SweepEveryTicks.ToString());
         Check("byte cap is 40 MB, entry cap 24", SnapshotCache.MaxBytes == 40L * 1024 * 1024 && SnapshotCache.MaxEntries == 24);
 
         static IntPtr K(int i) => new IntPtr(i);
         const long MB = 1024 * 1024;
-        var e = new System.Collections.Generic.List<(IntPtr, long, long)> { (K(1), 10 * MB, 100), (K(2), 10 * MB, 300), (K(3), 10 * MB, 200) };
+        var e = new System.Collections.Generic.List<(IntPtr, long, long, bool)> { (K(1), 10 * MB, 100, false), (K(2), 10 * MB, 300, false), (K(3), 10 * MB, 200, false) };
         var d = SnapshotBudget.ToDrop(e, 25 * MB, 24);
         Check("budget: over bytes drops the oldest first", d.Count == 1 && d[0] == K(1), string.Join(",", d));
         d = SnapshotBudget.ToDrop(e, 5 * MB, 24);
@@ -153,30 +156,31 @@ internal static class CoreTest
         Check("budget: entry limit drops the oldest", d.Count == 1 && d[0] == K(1), string.Join(",", d));
         d = SnapshotBudget.ToDrop(e, 100 * MB, 24);
         Check("budget: within both limits drops nothing", d.Count == 0);
-        d = SnapshotBudget.ToDrop(new[] { (K(7), 90 * MB, 5L) }, 40 * MB, 24);
+        d = SnapshotBudget.ToDrop(new[] { (K(7), 90 * MB, 5L, false) }, 40 * MB, 24);
         Check("budget: a single oversize entry is kept", d.Count == 0, string.Join(",", d));
-        d = SnapshotBudget.ToDrop(new[] { (K(1), 30 * MB, 1L), (K(2), 90 * MB, 2L) }, 40 * MB, 24);
+        d = SnapshotBudget.ToDrop(new[] { (K(1), 30 * MB, 1L, false), (K(2), 90 * MB, 2L, false) }, 40 * MB, 24);
         Check("budget: oversize newest is kept, older dropped", d.Count == 1 && d[0] == K(1), string.Join(",", d));
-        var ties = new[] { (K(5), MB, 10L), (K(3), MB, 10L), (K(4), MB, 10L) };
+        var ties = new[] { (K(5), MB, 10L, false), (K(3), MB, 10L, false), (K(4), MB, 10L, false) };
         var t1 = SnapshotBudget.ToDrop(ties, MB, 24); var t2 = SnapshotBudget.ToDrop(ties.Reverse().ToArray(), MB, 24);
         Check("budget: ties are deterministic (lowest key first, highest key is the newest)", t1.Count == 2 && t1[0] == K(3) && t1[1] == K(4) && t2.SequenceEqual(t1), string.Join(",", t1) + " / " + string.Join(",", t2));
 
-        Check("buffer plan: reuse when it fits", CaptureBuffer.Plan(1000, 800, 0) == BufferAction.Reuse && CaptureBuffer.Plan(1000, 1000, 99_000) == BufferAction.Reuse);
-        Check("buffer plan: grow when larger or empty", CaptureBuffer.Plan(1000, 1001, 0) == BufferAction.Grow && CaptureBuffer.Plan(0, 10, 0) == BufferAction.Grow);
-        Check("buffer plan: release after 30 s idle, not before", CaptureBuffer.Plan(1000, 0, 30_000) == BufferAction.Release && CaptureBuffer.Plan(1000, 0, 29_999) == BufferAction.Reuse);
-        Check("buffer plan: nothing to release when empty", CaptureBuffer.Plan(0, 0, 99_000) == BufferAction.Reuse);
+        // windows that are minimized (keep) cannot be recaptured: they go last
+        var mn = new[] { (K(1), 10 * MB, 10L, true), (K(2), 10 * MB, 20L, true), (K(3), 10 * MB, 30L, true), (K(4), 10 * MB, 40L, false), (K(5), 10 * MB, 50L, false), (K(6), 10 * MB, 60L, false) };
+        d = SnapshotBudget.ToDrop(mn, 40 * MB, 24);
+        Check("budget: normal windows go before older minimized ones", d.Count == 2 && d[0] == K(4) && d[1] == K(5), string.Join(",", d));
+        d = SnapshotBudget.ToDrop(mn, 10 * MB, 24);
+        Check("budget: minimized ones go only when no normal one is left, oldest first, newest stays", d.Count == 5 && d.SequenceEqual(new[] { K(4), K(5), K(1), K(2), K(3) }), string.Join(",", d));
+        d = SnapshotBudget.ToDrop(new[] { (K(1), 10 * MB, 10L, true), (K(2), 10 * MB, 20L, true), (K(3), 10 * MB, 30L, true) }, 15 * MB, 24);
+        Check("budget: only minimized ones: oldest first, newest kept", d.Count == 2 && d[0] == K(1) && d[1] == K(2), string.Join(",", d));
+        d = SnapshotBudget.ToDrop(new[] { (K(1), 10 * MB, 10L, false), (K(2), 10 * MB, 20L, true) }, 15 * MB, 24);
+        Check("budget: a newer minimized entry is kept, the older normal one goes", d.Count == 1 && d[0] == K(1), string.Join(",", d));
 
-        using var buf = new CaptureBuffer();
-        IntPtr first, second;
-        using (var l = buf.Lease(200, 100)) { first = l.Scan0; l.Bitmap.SetPixel(1, 1, System.Drawing.Color.White); }
-        using (var l = buf.Lease(200, 100)) { second = l.Scan0; var px = l.Bitmap.GetPixel(1, 1); Check("buffer: a lease starts cleared (no stale pixels)", px.R == 0 && px.G == 0 && px.B == 0, px.ToString()); }
-        Check("buffer: same size lease reuses the same memory", first != IntPtr.Zero && first == second);
-        using (var l = buf.Lease(150, 80)) Check("buffer: a smaller lease reuses it too", l.Scan0 == first);
-        Check("buffer: not released before 30 s idle", !buf.ReleaseIfIdle(Environment.TickCount64 + 29_000) && buf.Capacity > 0);
-        using (var l = buf.Lease(100, 50))
-            Check("buffer: never released while leased", !buf.ReleaseIfIdle(Environment.TickCount64 + 120_000) && buf.Capacity > 0);
-        Check("buffer: released after 30 s idle", buf.ReleaseIfIdle(Environment.TickCount64 + 120_000) && buf.Capacity == 0);
-        using (var l = buf.Lease(300, 300)) Check("buffer: usable again after release", l.Scan0 != IntPtr.Zero && buf.Capacity >= 300 * 3 * 300);
+        Check("backoff: 50 ms and 400 ms captures allow the next tick, 3000 ms does not",
+            SnapshotCache.BackoffMs(50) < SnapshotCache.PeriodMs && SnapshotCache.BackoffMs(400) < SnapshotCache.PeriodMs && SnapshotCache.BackoffMs(3000) > SnapshotCache.PeriodMs,
+            $"{SnapshotCache.BackoffMs(50)} {SnapshotCache.BackoffMs(400)} {SnapshotCache.BackoffMs(3000)}");
+        Check("backoff: floor is 3 s, then 12x the duration", SnapshotCache.BackoffMs(0) == 3000 && SnapshotCache.BackoffMs(250) == 3000 && SnapshotCache.BackoffMs(300) == 3600, $"{SnapshotCache.BackoffMs(0)} {SnapshotCache.BackoffMs(250)} {SnapshotCache.BackoffMs(300)}");
+        Check("sweep ticks are 6, 12, 18 and no others", SnapshotCache.IsSweepTick(6) && SnapshotCache.IsSweepTick(12) && SnapshotCache.IsSweepTick(18)
+            && !SnapshotCache.IsSweepTick(1) && !SnapshotCache.IsSweepTick(5) && !SnapshotCache.IsSweepTick(7) && !SnapshotCache.IsSweepTick(11));
     }
 
     static void ConfigMergeChecks()
@@ -541,6 +545,10 @@ internal static class CoreTest
         Check("span uses the virtual desktop size", t == (7680, 3072), t.ToString());
         t = Wallpaper.TargetSize(10000, 4000, 2560, 1440, 4, 7680, 2160, 0);
         Check("other modes use the monitor size", t == (3600, 1440), t.ToString());
+        t = Wallpaper.TargetSize(10000, 4000, 2560, 1440, 5, 7680, 2160, 2560);
+        Check("span ignores the cap (each monitor shows a slice of the full width)", t == (7680, 3072), t.ToString());
+        t = Wallpaper.TargetSize(10000, 4000, 2560, 1440, 4, 7680, 2160, 2560);
+        Check("other positions are still capped", t == (2560, 1024), t.ToString());
         t = Wallpaper.TargetSize(10000, 1, 100, 100, 4, 100, 100, 50);
         Check("never below 1 px", t.w >= 1 && t.h >= 1, t.ToString());
 
