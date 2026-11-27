@@ -51,12 +51,10 @@ internal sealed class HotEdge
             _raw = new System.Windows.Interop.HwndSource(p);
             _raw.AddHook(RawHook);
             var d = new[] { new RAWINPUTDEVICE { UsagePage = 1, Usage = 2, Flags = 0x100 /*RIDEV_INPUTSINK*/, Target = _raw.Handle } };
-            if (!RegisterRawInputDevices(d, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()))
-            {
-                if (!_rawFailed) Log.Write("hot edge: raw mouse input not available, pressure ignored");
-                _rawFailed = true;
-                StopRaw();
-            }
+            bool ok = RegisterRawInputDevices(d, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
+            if (!ok && !_rawFailed) Log.Write("hot edge: raw mouse input not available, pressure ignored");   // once per failure streak
+            _rawFailed = HotEdgeGeometry.RawFailedAfter(ok, _rawFailed);
+            if (!ok) StopRaw();
         }
         catch (Exception e) { _rawFailed = true; Log.Write("hot edge: raw input failed: " + e.GetType().Name); }
     }
@@ -209,7 +207,7 @@ internal sealed class HotEdge
         int next = HotEdgeGeometry.NextPollMs(dist, NearPx);
         if (_cfg.HotEdgePressure > 0)
         {
-            _gate.Update(near, Environment.TickCount64, out var change);
+            _gate.Update(HotEdgeGeometry.RawWanted(dist, NearPx), Environment.TickCount64, out var change);
             if (change is { } on) OnUi(on ? StartRaw : StopRaw);
         }
         if (near && !_wasNear && !_overlayVisible())
@@ -288,7 +286,13 @@ internal static class HotEdgeGeometry
     }
 
     /// <summary>How long to sleep before looking at the pointer again: rarely when far away, fast when close.</summary>
-    public static int NextPollMs(int distance, int nearPx) => distance > 3 * nearPx ? 50 : distance > nearPx ? 10 : 4;
+    public static int NextPollMs(int distance, int nearPx) => distance <= 0 ? 4 : distance <= nearPx ? 8 : distance <= 3 * nearPx ? 16 : 50;
+
+    /// <summary>Raw mouse input is on already in the mid band, so the overshoot of a fast flick counts towards the pressure.</summary>
+    public static bool RawWanted(int distance, int nearPx) => distance <= 3 * nearPx;
+
+    /// <summary>A good registration clears an earlier failure (later attempts may work), a bad one sets it.</summary>
+    public static bool RawFailedAfter(bool registered, bool wasFailed) => !registered;
 
     /// <summary>Raw movement (x, y) counted towards the configured edge/corner.</summary>
     public static int Pushed(EdgeKind k, int x, int y)
