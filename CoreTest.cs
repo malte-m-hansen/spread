@@ -35,8 +35,102 @@ internal static class CoreTest
         AutostartTaskChecks();
         ResultsLayoutChecks();
         AltMenuChecks();
+        HotEdgeChecks();
         Console.WriteLine(_fail == 0 ? "CORE TEST PASSED" : $"CORE TEST FAILED ({_fail})");
         return _fail == 0 ? 0 : 1;
+    }
+
+    // The string based InZone as it was before the rewrite: the reference for the new one.
+    static bool OldInZone(string edge, POINT p, RECT m, int t)
+    {
+        string e = edge.ToLowerInvariant();
+        bool top = p.Y < m.Top + t, bottom = p.Y >= m.Bottom - t, left = p.X < m.Left + t, right = p.X >= m.Right - t;
+        return e switch
+        {
+            "bottom" => bottom, "top" => top, "left" => left, "right" => right,
+            "top-left" => top && left, "top-right" => top && right,
+            "bottom-left" => bottom && left, "bottom-right" => bottom && right,
+            _ => false
+        };
+    }
+
+    static void HotEdgeChecks()
+    {
+        Console.WriteLine("Hot edge geometry and raw input gate:");
+        string[] names = { "bottom", "top", "left", "right", "top-left", "top-right", "bottom-left", "bottom-right", "none", "Bottom-Right", "TOP", "bogus", "" };
+        var mons = new[] { new RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 }, new RECT { Left = -2560, Top = -200, Right = 0, Bottom = 1240 } };
+        int bad = 0, total = 0; string first = "";
+        foreach (var name in names)
+        {
+            var k = HotEdgeGeometry.ParseEdge(name);
+            foreach (var m in mons)
+                for (int x = m.Left - 5; x <= m.Right + 5; x += 7)
+                    for (int y = m.Top - 5; y <= m.Bottom + 5; y += 7)
+                        foreach (int t in new[] { 1, 60 })
+                        {
+                            var p = new POINT { X = x, Y = y };
+                            total++;
+                            if (OldInZone(name, p, m, t) != HotEdgeGeometry.InZone(k, p, m, t)) { if (bad++ == 0) first = $"{name} {x},{y} t={t}"; }
+                        }
+            // exact boundaries
+            foreach (var m in mons)
+                foreach (var (x, y) in new[] { (m.Left, m.Top), (m.Left + 59, m.Top + 59), (m.Left + 60, m.Top + 60), (m.Right - 1, m.Bottom - 1), (m.Right - 60, m.Bottom - 60), (m.Right - 61, m.Bottom - 61), (m.Right, m.Bottom) })
+                {
+                    var p = new POINT { X = x, Y = y };
+                    total++;
+                    if (OldInZone(name, p, m, 60) != HotEdgeGeometry.InZone(k, p, m, 60)) { if (bad++ == 0) first = $"{name} {x},{y} edge"; }
+                }
+        }
+        Check($"InZone equals the old string version ({total} cases, 8 edges + none, negative monitor)", bad == 0, $"{bad} differ, first: {first}");
+        Check("ParseEdge: case-insensitive, unknown is None", HotEdgeGeometry.ParseEdge("Top-Left") == EdgeKind.TopLeft && HotEdgeGeometry.ParseEdge("BOTTOM") == EdgeKind.Bottom
+            && HotEdgeGeometry.ParseEdge("none") == EdgeKind.None && HotEdgeGeometry.ParseEdge("x") == EdgeKind.None && HotEdgeGeometry.ParseEdge(null) == EdgeKind.None
+            && HotEdgeGeometry.ParseEdge("right") == EdgeKind.Right && HotEdgeGeometry.ParseEdge("bottom-right") == EdgeKind.BottomRight);
+
+        var mon = new RECT { Left = -1920, Top = 0, Right = 0, Bottom = 1080 };
+        POINT At(int x, int y) => new POINT { X = x, Y = y };
+        Check("Distance: single edges", HotEdgeGeometry.Distance(EdgeKind.Top, At(-100, 30), mon) == 30 && HotEdgeGeometry.Distance(EdgeKind.Bottom, At(-100, 1000), mon) == 79
+            && HotEdgeGeometry.Distance(EdgeKind.Left, At(-1900, 500), mon) == 20 && HotEdgeGeometry.Distance(EdgeKind.Right, At(-50, 500), mon) == 49);
+        Check("Distance: zero on the edge pixel, clamped when outside", HotEdgeGeometry.Distance(EdgeKind.Bottom, At(-5, 1079), mon) == 0 && HotEdgeGeometry.Distance(EdgeKind.Top, At(-5, -40), mon) == 0
+            && HotEdgeGeometry.Distance(EdgeKind.Right, At(300, 5), mon) == 0 && HotEdgeGeometry.Distance(EdgeKind.Left, At(-3000, 5), mon) == 0);
+        Check("Distance: a corner uses the larger axis distance", HotEdgeGeometry.Distance(EdgeKind.TopLeft, At(-1900, 300), mon) == 300 && HotEdgeGeometry.Distance(EdgeKind.TopRight, At(-100, 20), mon) == 99
+            && HotEdgeGeometry.Distance(EdgeKind.BottomLeft, At(-1000, 1070), mon) == 920 && HotEdgeGeometry.Distance(EdgeKind.BottomRight, At(-30, 1000), mon) == 79);
+        Check("Distance: None is int.MaxValue", HotEdgeGeometry.Distance(EdgeKind.None, At(0, 0), mon) == int.MaxValue);
+        Check("Distance 0 means inside the 1 px zone", HotEdgeGeometry.Distance(EdgeKind.Bottom, At(-1, 1079), mon) == 0 && HotEdgeGeometry.InZone(EdgeKind.Bottom, At(-1, 1079), mon, 1)
+            && HotEdgeGeometry.Distance(EdgeKind.Bottom, At(-1, 1078), mon) == 1 && !HotEdgeGeometry.InZone(EdgeKind.Bottom, At(-1, 1078), mon, 1));
+
+        Check("NextPollMs: far 50, mid 10, near 4 (boundaries)", HotEdgeGeometry.NextPollMs(181, 60) == 50 && HotEdgeGeometry.NextPollMs(180, 60) == 10 && HotEdgeGeometry.NextPollMs(61, 60) == 10
+            && HotEdgeGeometry.NextPollMs(60, 60) == 4 && HotEdgeGeometry.NextPollMs(0, 60) == 4 && HotEdgeGeometry.NextPollMs(int.MaxValue, 60) == 50);
+
+        bool pushOk = true; string pd = "";
+        foreach (var name in names)
+            foreach (var (x, y) in new[] { (0, 0), (100, 0), (-100, 0), (0, 100), (0, -100), (70, -30), (-70, 30), (-5, -9), (40, 80) })
+            {
+                string e = name.ToLowerInvariant();
+                int px = e.EndsWith("left") ? Math.Max(0, -x) : e.EndsWith("right") ? Math.Max(0, x) : 0;
+                int py = e.StartsWith("top") ? Math.Max(0, -y) : e.StartsWith("bottom") ? Math.Max(0, y) : 0;
+                if (px + py != HotEdgeGeometry.Pushed(HotEdgeGeometry.ParseEdge(name), x, y)) { pushOk = false; pd = $"{name} {x},{y}"; }
+            }
+        Check("Pushed equals the old arithmetic for every edge", pushOk, pd);
+
+        var g = new RawInputGate();
+        bool? ch;
+        bool on = g.Update(false, 0, out ch);
+        Check("gate: starts off and reports nothing", !on && ch == null);
+        on = g.Update(true, 100, out ch);
+        Check("gate: on at once when near, reported once", on && ch == true);
+        on = g.Update(true, 104, out ch);
+        Check("gate: staying near reports nothing", on && ch == null);
+        on = g.Update(false, 200, out ch);
+        Check("gate: a brief leave keeps it on", on && ch == null);
+        on = g.Update(true, 400, out ch);
+        on = g.Update(false, 500, out ch); bool on2 = g.Update(false, 999, out var ch2);
+        Check("gate: coming back resets the away time (no off 499 ms after the new leave)", on && on2 && ch == null && ch2 == null);
+        on = g.Update(false, 1000, out ch);
+        Check("gate: off after 500 ms away, reported once", !on && ch == false);
+        on = g.Update(false, 1500, out ch);
+        Check("gate: staying away reports nothing more", !on && ch == null);
+        on = g.Update(true, 1600, out ch);
+        Check("gate: comes back on at once", on && ch == true);
     }
 
     static void ConfigMergeChecks()
