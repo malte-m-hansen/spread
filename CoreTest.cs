@@ -180,6 +180,12 @@ internal static class CoreTest
         Check("a reservation taller than the bar is a gap (the laptop's 48 px left behind on a 125% monitor = 8 px of wallpaper)", AppBarMath.ReservedGap(mon, Work(48), 40) == 8);
         Check("a matching reservation has no gap; a missing one is negative", AppBarMath.ReservedGap(mon, Work(40), 40) == 0 && AppBarMath.ReservedGap(mon, Work(0), 40) == -40);
         Check("the gap is measured from the monitor's own top (a monitor not at 0,0)", AppBarMath.ReservedGap(new RECT { Left = -2880, Top = -300, Right = 0, Bottom = 1500 }, new RECT { Left = -2880, Top = -252, Right = 0, Bottom = 1500 }, 48) == 0);
+        // after a dock/undock the bar window is resized (laptop 2560 px <-> monitor 5120 px) but Windows can leave the new area unpainted: wallpaper shows through
+        var small = new RECT { Left = 0, Top = 0, Right = 2560, Bottom = 48 };
+        var wide = new RECT { Left = 0, Top = 0, Right = 5120, Bottom = 40 };
+        Check("a bar that was never painted, or whose size changed (undock <-> dock), is repainted; the same size is not",
+            AppBarMath.NeedsRepaint(null, wide) && AppBarMath.NeedsRepaint(small, wide) && AppBarMath.NeedsRepaint(wide, small) && !AppBarMath.NeedsRepaint(wide, wide));
+        Check("the repaint asks for everything now: invalidate, erase, children, update at once, frame (RDW 0x1|0x4|0x80|0x100|0x400)", AppBarMath.RepaintFlags == 0x585u, AppBarMath.RepaintFlags.ToString("x"));
         Check("checking again is bounded: 400 ms, 1 s, 2.5 s, then give up", AppBarMath.SettleDelayMs(0) == 400 && AppBarMath.SettleDelayMs(1) == 1000 && AppBarMath.SettleDelayMs(2) == 2500 && AppBarMath.SettleDelayMs(3) < 0 && AppBarMath.SettleDelayMs(99) < 0);
     }
 

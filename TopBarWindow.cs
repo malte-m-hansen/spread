@@ -40,6 +40,8 @@ internal sealed class TopBarWindow : Window
     readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(5) };
     readonly DispatcherTimer _debounce = new() { Interval = TimeSpan.FromMilliseconds(250) };
     readonly DispatcherTimer _settle = new();
+    readonly DispatcherTimer _lateRepaint = new() { Interval = TimeSpan.FromMilliseconds(2000) };
+    RECT? _lastBar;
     int _settleAttempt;
     readonly Dictionary<string, string> _names = new(StringComparer.OrdinalIgnoreCase);
     readonly uint _selfPid = (uint)Environment.ProcessId;
@@ -66,6 +68,7 @@ internal sealed class TopBarWindow : Window
         _timer.Tick += (_, _) => { UpdateClock(); UpdateBattery(); };
         _debounce.Tick += (_, _) => { _debounce.Stop(); WorkAreaChanged?.Invoke(); };
         _settle.Tick += (_, _) => OnSettle();
+        _lateRepaint.Tick += (_, _) => { _lateRepaint.Stop(); Repaint(); };
     }
 
     // ---------- UI ----------
@@ -554,6 +557,8 @@ internal sealed class TopBarWindow : Window
         abd.rc.Bottom = abd.rc.Top + _heightPx;
         Native.SHAppBarMessage(Native.ABM_SETPOS, ref abd);
         Native.SetWindowPos(_hwnd, ZOrderFor(_fullscreenApp), abd.rc.Left, abd.rc.Top, abd.rc.Width, abd.rc.Height, Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+        if (AppBarMath.NeedsRepaint(_lastBar, abd.rc)) Dispatcher.BeginInvoke(new Action(Repaint), DispatcherPriority.Render);
+        _lastBar = abd.rc;
         _debounce.Stop(); _debounce.Start();
     }
 
@@ -568,12 +573,20 @@ internal sealed class TopBarWindow : Window
         _settle.Start();
     }
 
+    /// <summary>Paint the whole bar window again now (the area that came back after a resize can be left unpainted).</summary>
+    void Repaint()
+    {
+        try { if (_hwnd != IntPtr.Zero) Native.RedrawWindow(_hwnd, IntPtr.Zero, IntPtr.Zero, AppBarMath.RepaintFlags); }
+        catch (Exception e) { Log.Write("top bar repaint failed: " + e.GetType().Name); }
+    }
+
     /// <summary>Register again with fresh numbers, then check that what Windows reserves is exactly the bar; if not, try again a few times.</summary>
     void OnSettle()
     {
         _settle.Stop();
         if (!_registered) return;
         SetPosition();
+        Repaint();   // cheap (one 40 px strip); see AppBarMath.NeedsRepaint
         var mi = MeasurePrimary();
         int gap = AppBarMath.ReservedGap(mi.rcMonitor, mi.rcWork, _heightPx);
         if (gap == 0)
@@ -613,7 +626,7 @@ internal sealed class TopBarWindow : Window
         else if (msg == 0x007E /*WM_DISPLAYCHANGE*/ || msg == 0x02E0 /*WM_DPICHANGED*/)
         {
             Dispatcher.BeginInvoke(new Action(RegisterAppBar), DispatcherPriority.Background);
-            Dispatcher.BeginInvoke(new Action(() => ScheduleSettle(reset: true)), DispatcherPriority.Background);   // Windows applies a dock in steps: look again afterwards
+            Dispatcher.BeginInvoke(new Action(() => { ScheduleSettle(reset: true); _lateRepaint.Stop(); _lateRepaint.Start(); }), DispatcherPriority.Background);   // Windows applies a dock in steps: look (and repaint) again afterwards
         }
         else if (msg == 0x001A /*WM_SETTINGCHANGE*/ && wParam.ToInt32() == 0x2F /*SPI_SETWORKAREA*/)
         { _debounce.Stop(); _debounce.Start(); }
@@ -627,7 +640,7 @@ internal sealed class TopBarWindow : Window
         {
             _revealTimer.Stop(); Native.UnregisterHotKey(_hwnd, 0x5351); _widgetTimer.Stop();
             foreach (var w in _left.Concat(_right).Concat(_inPill)) { try { w.Stop(); } catch { } }
-            _timer.Stop(); _trayTimer.Stop(); _settle.Stop(); _events.Foreground -= OnForeground;
+            _timer.Stop(); _trayTimer.Stop(); _settle.Stop(); _lateRepaint.Stop(); _events.Foreground -= OnForeground;
             if (_registered)
             {
                 var abd = new Native.APPBARDATA { cbSize = (uint)Marshal.SizeOf<Native.APPBARDATA>(), hWnd = _hwnd };
