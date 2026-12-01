@@ -26,6 +26,7 @@ internal static class CoreTest
         ConfigMergeChecks();
         RestartChecks();
         WallpaperChecks();
+        WallpaperSizeChecks();
         TickRecoveryChecks();
         DpiRectChecks();
         MinimizedPlacementChecks();
@@ -35,8 +36,151 @@ internal static class CoreTest
         AutostartTaskChecks();
         ResultsLayoutChecks();
         AltMenuChecks();
+        HotEdgeChecks();
+        SnapshotChecks();
         Console.WriteLine(_fail == 0 ? "CORE TEST PASSED" : $"CORE TEST FAILED ({_fail})");
         return _fail == 0 ? 0 : 1;
+    }
+
+    // The string based InZone as it was before the rewrite: the reference for the new one.
+    static bool OldInZone(string edge, POINT p, RECT m, int t)
+    {
+        string e = edge.ToLowerInvariant();
+        bool top = p.Y < m.Top + t, bottom = p.Y >= m.Bottom - t, left = p.X < m.Left + t, right = p.X >= m.Right - t;
+        return e switch
+        {
+            "bottom" => bottom, "top" => top, "left" => left, "right" => right,
+            "top-left" => top && left, "top-right" => top && right,
+            "bottom-left" => bottom && left, "bottom-right" => bottom && right,
+            _ => false
+        };
+    }
+
+    static void HotEdgeChecks()
+    {
+        Console.WriteLine("Hot edge geometry and raw input gate:");
+        string[] names = { "bottom", "top", "left", "right", "top-left", "top-right", "bottom-left", "bottom-right", "none", "Bottom-Right", "TOP", "bogus", "" };
+        var mons = new[] { new RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 }, new RECT { Left = -2560, Top = -200, Right = 0, Bottom = 1240 } };
+        int bad = 0, total = 0; string first = "";
+        foreach (var name in names)
+        {
+            var k = HotEdgeGeometry.ParseEdge(name);
+            foreach (var m in mons)
+                for (int x = m.Left - 5; x <= m.Right + 5; x += 7)
+                    for (int y = m.Top - 5; y <= m.Bottom + 5; y += 7)
+                        foreach (int t in new[] { 1, 60 })
+                        {
+                            var p = new POINT { X = x, Y = y };
+                            total++;
+                            if (OldInZone(name, p, m, t) != HotEdgeGeometry.InZone(k, p, m, t)) { if (bad++ == 0) first = $"{name} {x},{y} t={t}"; }
+                        }
+            // exact boundaries
+            foreach (var m in mons)
+                foreach (var (x, y) in new[] { (m.Left, m.Top), (m.Left + 59, m.Top + 59), (m.Left + 60, m.Top + 60), (m.Right - 1, m.Bottom - 1), (m.Right - 60, m.Bottom - 60), (m.Right - 61, m.Bottom - 61), (m.Right, m.Bottom) })
+                {
+                    var p = new POINT { X = x, Y = y };
+                    total++;
+                    if (OldInZone(name, p, m, 60) != HotEdgeGeometry.InZone(k, p, m, 60)) { if (bad++ == 0) first = $"{name} {x},{y} edge"; }
+                }
+        }
+        Check($"InZone equals the old string version ({total} cases, 8 edges + none, negative monitor)", bad == 0, $"{bad} differ, first: {first}");
+        Check("ParseEdge: case-insensitive, unknown is None", HotEdgeGeometry.ParseEdge("Top-Left") == EdgeKind.TopLeft && HotEdgeGeometry.ParseEdge("BOTTOM") == EdgeKind.Bottom
+            && HotEdgeGeometry.ParseEdge("none") == EdgeKind.None && HotEdgeGeometry.ParseEdge("x") == EdgeKind.None && HotEdgeGeometry.ParseEdge(null) == EdgeKind.None
+            && HotEdgeGeometry.ParseEdge("right") == EdgeKind.Right && HotEdgeGeometry.ParseEdge("bottom-right") == EdgeKind.BottomRight);
+
+        var mon = new RECT { Left = -1920, Top = 0, Right = 0, Bottom = 1080 };
+        POINT At(int x, int y) => new POINT { X = x, Y = y };
+        Check("Distance: single edges", HotEdgeGeometry.Distance(EdgeKind.Top, At(-100, 30), mon) == 30 && HotEdgeGeometry.Distance(EdgeKind.Bottom, At(-100, 1000), mon) == 79
+            && HotEdgeGeometry.Distance(EdgeKind.Left, At(-1900, 500), mon) == 20 && HotEdgeGeometry.Distance(EdgeKind.Right, At(-50, 500), mon) == 49);
+        Check("Distance: zero on the edge pixel, clamped when outside", HotEdgeGeometry.Distance(EdgeKind.Bottom, At(-5, 1079), mon) == 0 && HotEdgeGeometry.Distance(EdgeKind.Top, At(-5, -40), mon) == 0
+            && HotEdgeGeometry.Distance(EdgeKind.Right, At(300, 5), mon) == 0 && HotEdgeGeometry.Distance(EdgeKind.Left, At(-3000, 5), mon) == 0);
+        Check("Distance: a corner uses the larger axis distance", HotEdgeGeometry.Distance(EdgeKind.TopLeft, At(-1900, 300), mon) == 300 && HotEdgeGeometry.Distance(EdgeKind.TopRight, At(-100, 20), mon) == 99
+            && HotEdgeGeometry.Distance(EdgeKind.BottomLeft, At(-1000, 1070), mon) == 920 && HotEdgeGeometry.Distance(EdgeKind.BottomRight, At(-30, 1000), mon) == 79);
+        Check("Distance: None is int.MaxValue", HotEdgeGeometry.Distance(EdgeKind.None, At(0, 0), mon) == int.MaxValue);
+        Check("Distance 0 means inside the 1 px zone", HotEdgeGeometry.Distance(EdgeKind.Bottom, At(-1, 1079), mon) == 0 && HotEdgeGeometry.InZone(EdgeKind.Bottom, At(-1, 1079), mon, 1)
+            && HotEdgeGeometry.Distance(EdgeKind.Bottom, At(-1, 1078), mon) == 1 && !HotEdgeGeometry.InZone(EdgeKind.Bottom, At(-1, 1078), mon, 1));
+
+        Check("NextPollMs: on the edge 4, near 8, mid 16, far 50 (boundaries)", HotEdgeGeometry.NextPollMs(0, 60) == 4 && HotEdgeGeometry.NextPollMs(1, 60) == 8 && HotEdgeGeometry.NextPollMs(60, 60) == 8
+            && HotEdgeGeometry.NextPollMs(61, 60) == 16 && HotEdgeGeometry.NextPollMs(180, 60) == 16 && HotEdgeGeometry.NextPollMs(181, 60) == 50 && HotEdgeGeometry.NextPollMs(int.MaxValue, 60) == 50);
+        Check("RawWanted: raw input is on in the mid band (3x near), off beyond", HotEdgeGeometry.RawWanted(0, 60) && HotEdgeGeometry.RawWanted(61, 60) && HotEdgeGeometry.RawWanted(180, 60)
+            && !HotEdgeGeometry.RawWanted(181, 60) && !HotEdgeGeometry.RawWanted(int.MaxValue, 60));
+        Check("RawFailedAfter: a good registration clears the failure, a bad one sets it", !HotEdgeGeometry.RawFailedAfter(true, true) && HotEdgeGeometry.RawFailedAfter(false, false) && HotEdgeGeometry.RawFailedAfter(false, true) && !HotEdgeGeometry.RawFailedAfter(true, false));
+
+        bool pushOk = true; string pd = "";
+        foreach (var name in names)
+            foreach (var (x, y) in new[] { (0, 0), (100, 0), (-100, 0), (0, 100), (0, -100), (70, -30), (-70, 30), (-5, -9), (40, 80) })
+            {
+                string e = name.ToLowerInvariant();
+                int px = e.EndsWith("left") ? Math.Max(0, -x) : e.EndsWith("right") ? Math.Max(0, x) : 0;
+                int py = e.StartsWith("top") ? Math.Max(0, -y) : e.StartsWith("bottom") ? Math.Max(0, y) : 0;
+                if (px + py != HotEdgeGeometry.Pushed(HotEdgeGeometry.ParseEdge(name), x, y)) { pushOk = false; pd = $"{name} {x},{y}"; }
+            }
+        Check("Pushed equals the old arithmetic for every edge", pushOk, pd);
+
+        var g = new RawInputGate();
+        bool? ch;
+        bool on = g.Update(false, 0, out ch);
+        Check("gate: starts off and reports nothing", !on && ch == null);
+        on = g.Update(true, 100, out ch);
+        Check("gate: on at once when near, reported once", on && ch == true);
+        on = g.Update(true, 104, out ch);
+        Check("gate: staying near reports nothing", on && ch == null);
+        on = g.Update(false, 200, out ch);
+        Check("gate: a brief leave keeps it on", on && ch == null);
+        on = g.Update(true, 400, out ch);
+        on = g.Update(false, 500, out ch); bool on2 = g.Update(false, 999, out var ch2);
+        Check("gate: coming back resets the away time (no off 499 ms after the new leave)", on && on2 && ch == null && ch2 == null);
+        on = g.Update(false, 1000, out ch);
+        Check("gate: off after 500 ms away, reported once", !on && ch == false);
+        on = g.Update(false, 1500, out ch);
+        Check("gate: staying away reports nothing more", !on && ch == null);
+        on = g.Update(true, 1600, out ch);
+        Check("gate: comes back on at once", on && ch == true);
+    }
+
+    static void SnapshotChecks()
+    {
+        Console.WriteLine("Snapshot cache budget and cadence:");
+        Check("capture period is 20 s", SnapshotCache.PeriodMs == 20000, SnapshotCache.PeriodMs.ToString());
+        Check("sweep every 6th tick", SnapshotCache.SweepEveryTicks == 6, SnapshotCache.SweepEveryTicks.ToString());
+        Check("byte cap is 40 MB, entry cap 24", SnapshotCache.MaxBytes == 40L * 1024 * 1024 && SnapshotCache.MaxEntries == 24);
+
+        static IntPtr K(int i) => new IntPtr(i);
+        const long MB = 1024 * 1024;
+        var e = new System.Collections.Generic.List<(IntPtr, long, long, bool)> { (K(1), 10 * MB, 100, false), (K(2), 10 * MB, 300, false), (K(3), 10 * MB, 200, false) };
+        var d = SnapshotBudget.ToDrop(e, 25 * MB, 24);
+        Check("budget: over bytes drops the oldest first", d.Count == 1 && d[0] == K(1), string.Join(",", d));
+        d = SnapshotBudget.ToDrop(e, 5 * MB, 24);
+        Check("budget: keeps dropping until it fits, newest survives", d.Count == 2 && d[0] == K(1) && d[1] == K(3), string.Join(",", d));
+        d = SnapshotBudget.ToDrop(e, 100 * MB, 2);
+        Check("budget: entry limit drops the oldest", d.Count == 1 && d[0] == K(1), string.Join(",", d));
+        d = SnapshotBudget.ToDrop(e, 100 * MB, 24);
+        Check("budget: within both limits drops nothing", d.Count == 0);
+        d = SnapshotBudget.ToDrop(new[] { (K(7), 90 * MB, 5L, false) }, 40 * MB, 24);
+        Check("budget: a single oversize entry is kept", d.Count == 0, string.Join(",", d));
+        d = SnapshotBudget.ToDrop(new[] { (K(1), 30 * MB, 1L, false), (K(2), 90 * MB, 2L, false) }, 40 * MB, 24);
+        Check("budget: oversize newest is kept, older dropped", d.Count == 1 && d[0] == K(1), string.Join(",", d));
+        var ties = new[] { (K(5), MB, 10L, false), (K(3), MB, 10L, false), (K(4), MB, 10L, false) };
+        var t1 = SnapshotBudget.ToDrop(ties, MB, 24); var t2 = SnapshotBudget.ToDrop(ties.Reverse().ToArray(), MB, 24);
+        Check("budget: ties are deterministic (lowest key first, highest key is the newest)", t1.Count == 2 && t1[0] == K(3) && t1[1] == K(4) && t2.SequenceEqual(t1), string.Join(",", t1) + " / " + string.Join(",", t2));
+
+        // windows that are minimized (keep) cannot be recaptured: they go last
+        var mn = new[] { (K(1), 10 * MB, 10L, true), (K(2), 10 * MB, 20L, true), (K(3), 10 * MB, 30L, true), (K(4), 10 * MB, 40L, false), (K(5), 10 * MB, 50L, false), (K(6), 10 * MB, 60L, false) };
+        d = SnapshotBudget.ToDrop(mn, 40 * MB, 24);
+        Check("budget: normal windows go before older minimized ones", d.Count == 2 && d[0] == K(4) && d[1] == K(5), string.Join(",", d));
+        d = SnapshotBudget.ToDrop(mn, 10 * MB, 24);
+        Check("budget: minimized ones go only when no normal one is left, oldest first, newest stays", d.Count == 5 && d.SequenceEqual(new[] { K(4), K(5), K(1), K(2), K(3) }), string.Join(",", d));
+        d = SnapshotBudget.ToDrop(new[] { (K(1), 10 * MB, 10L, true), (K(2), 10 * MB, 20L, true), (K(3), 10 * MB, 30L, true) }, 15 * MB, 24);
+        Check("budget: only minimized ones: oldest first, newest kept", d.Count == 2 && d[0] == K(1) && d[1] == K(2), string.Join(",", d));
+        d = SnapshotBudget.ToDrop(new[] { (K(1), 10 * MB, 10L, false), (K(2), 10 * MB, 20L, true) }, 15 * MB, 24);
+        Check("budget: a newer minimized entry is kept, the older normal one goes", d.Count == 1 && d[0] == K(1), string.Join(",", d));
+
+        Check("backoff: 50 ms and 400 ms captures allow the next tick, 3000 ms does not",
+            SnapshotCache.BackoffMs(50) < SnapshotCache.PeriodMs && SnapshotCache.BackoffMs(400) < SnapshotCache.PeriodMs && SnapshotCache.BackoffMs(3000) > SnapshotCache.PeriodMs,
+            $"{SnapshotCache.BackoffMs(50)} {SnapshotCache.BackoffMs(400)} {SnapshotCache.BackoffMs(3000)}");
+        Check("backoff: floor is 3 s, then 12x the duration", SnapshotCache.BackoffMs(0) == 3000 && SnapshotCache.BackoffMs(250) == 3000 && SnapshotCache.BackoffMs(300) == 3600, $"{SnapshotCache.BackoffMs(0)} {SnapshotCache.BackoffMs(250)} {SnapshotCache.BackoffMs(300)}");
+        Check("sweep ticks are 6, 12, 18 and no others", SnapshotCache.IsSweepTick(6) && SnapshotCache.IsSweepTick(12) && SnapshotCache.IsSweepTick(18)
+            && !SnapshotCache.IsSweepTick(1) && !SnapshotCache.IsSweepTick(5) && !SnapshotCache.IsSweepTick(7) && !SnapshotCache.IsSweepTick(11));
     }
 
     static void ConfigMergeChecks()
@@ -363,7 +507,7 @@ internal static class CoreTest
         Console.WriteLine("Wallpaper cache:");
         var m1 = new RECT { Left = 0, Top = 0, Right = 2560, Bottom = 1440 };
         var m2 = new RECT { Left = 2560, Top = 0, Right = 5120, Bottom = 1440 };   // same size as m1
-        string K(string path, string? mon, RECT r, int pos = 4) => Wallpaper.CacheKey(path, mon, r, pos);
+        string K(string path, string? mon, RECT r, int pos = 4) => Wallpaper.CacheKey(path, mon, r, pos, 0);
         const string idA = @"\\?\DISPLAY#A#1", idB = @"\\?\DISPLAY#B#2";
 
         var d = new ConcurrentDictionary<string, int>();
@@ -388,6 +532,49 @@ internal static class CoreTest
 
         Check("no monitor id (single monitor): the key still tells monitors apart by their rect",
             K(@"C:\w\a.jpg", null, m1) != K(@"C:\w\a.jpg", null, m2));
+    }
+
+    static void WallpaperSizeChecks()
+    {
+        Console.WriteLine("Wallpaper size and dimming:");
+        var t = Wallpaper.TargetSize(10819, 4528, 5120, 2160, 4, 7680, 2160, 0);
+        Check("fill on a 5120x2160 monitor: today's size, no cap", t == (5161, 2159), t.ToString());
+        t = Wallpaper.TargetSize(10819, 4528, 5120, 2160, 4, 7680, 2160, 2560);
+        Check("cap 2560 -> 2560x1071", t == (2560, 1071), t.ToString());
+        t = Wallpaper.TargetSize(1920, 1080, 5120, 2160, 4, 7680, 2160, 0);
+        Check("a picture smaller than the monitor is never upscaled", t == (1920, 1080), t.ToString());
+        t = Wallpaper.TargetSize(4000, 8000, 1000, 500, 4, 1000, 500, 0);
+        Check("portrait picture: width covers the monitor, aspect kept", t == (1000, 2000), t.ToString());
+        t = Wallpaper.TargetSize(4000, 8000, 1000, 500, 4, 1000, 500, 1500);
+        Check("portrait picture with cap: the long side (height) is capped", t == (750, 1500), t.ToString());
+        t = Wallpaper.TargetSize(10000, 4000, 2560, 1440, 5, 7680, 2160, 0);
+        Check("span uses the virtual desktop size", t == (7680, 3072), t.ToString());
+        t = Wallpaper.TargetSize(10000, 4000, 2560, 1440, 4, 7680, 2160, 0);
+        Check("other modes use the monitor size", t == (3600, 1440), t.ToString());
+        t = Wallpaper.TargetSize(10000, 4000, 2560, 1440, 5, 7680, 2160, 2560);
+        Check("span ignores the cap (each monitor shows a slice of the full width)", t == (7680, 3072), t.ToString());
+        t = Wallpaper.TargetSize(10000, 4000, 2560, 1440, 4, 7680, 2160, 2560);
+        Check("other positions are still capped", t == (2560, 1024), t.ToString());
+        t = Wallpaper.TargetSize(10000, 1, 100, 100, 4, 100, 100, 50);
+        Check("never below 1 px", t.w >= 1 && t.h >= 1, t.ToString());
+
+        foreach (int mul in new[] { 0, 1, 148, 255 })
+        {
+            var buf = new byte[] { 0, 1, 2, 255, 255, 255, 255, 0, 10, 100, 200, 77, 128, 127, 3, 9, 250, 251 };
+            var old = (byte[])buf.Clone();
+            for (int i = 0; i + 3 < old.Length; i += 4) { old[i] = (byte)((old[i] * mul) >> 8); old[i + 1] = (byte)((old[i + 1] * mul) >> 8); old[i + 2] = (byte)((old[i + 2] * mul) >> 8); }
+            Wallpaper.Dim(buf, 4, 1, 16, mul);   // 4 px x 1 row, trailing bytes untouched
+            Check($"dim with mul {mul} equals the old formula, alpha untouched", buf.AsSpan().SequenceEqual(old), BitConverter.ToString(buf));
+        }
+        var rows = new byte[3 * 3 * 4]; for (int i = 0; i < rows.Length; i++) rows[i] = (byte)(i * 7);
+        var exp = (byte[])rows.Clone();
+        for (int i = 0; i < exp.Length; i++) if (i % 4 != 3) exp[i] = (byte)((exp[i] * 148) >> 8);
+        Wallpaper.Dim(rows, 3, 3, 12, 148);
+        Check("dim over 3x3 rows", rows.AsSpan().SequenceEqual(exp));
+
+        var m = new RECT { Left = 0, Top = 0, Right = 2560, Bottom = 1440 };
+        Check("cache key differs per cap", Wallpaper.CacheKey("a.jpg", "m", m, 4, 2560) != Wallpaper.CacheKey("a.jpg", "m", m, 4, 0));
+        Check("cache key same cap is stable", Wallpaper.CacheKey("a.jpg", "m", m, 4, 2560) == Wallpaper.CacheKey("a.jpg", "m", m, 4, 2560));
     }
 
     static void TickRecoveryChecks()

@@ -17,12 +17,14 @@ namespace Spread;
 /// <summary>
 /// DWM cannot preview minimized windows, and the "about to minimize" notification arrives too late to capture them.
 /// So Spread keeps one reduced, in-memory snapshot of the window you are using: refreshed when you switch away from it
-/// and every few seconds while you are active (skipped when idle). When you then minimize it, a recent image exists.
+/// and every ~20 s while you are active (skipped when idle). When you then minimize it, a recent image exists.
 /// Only the foreground window is ever captured; images live in RAM only and are never written to disk.
 /// </summary>
 internal sealed class SnapshotCache
 {
-    const int MaxEntries = 24, MaxLongSide = 1280, PeriodMs = 3000, IdleSkipMs = 8000;
+    internal const int MaxEntries = 24, PeriodMs = 20_000, SweepEveryTicks = 6, BackoffFloorMs = 3000;
+    internal const long MaxBytes = 40L * 1024 * 1024;
+    const int MaxLongSide = 1280, IdleSkipMs = 8000;
 
     readonly Dictionary<IntPtr, BitmapSource> _map = new();
     readonly Dictionary<IntPtr, long> _when = new();
@@ -40,6 +42,9 @@ internal sealed class SnapshotCache
     long _pauseUntil, _nextAllowed;
 
     /// <summary>No captures for a while (called when the pointer nears the hot edge: an overview open is imminent).</summary>
+    /// <summary>How long to leave the app alone after a capture that took durationMs.</summary>
+    internal static long BackoffMs(long durationMs) => Math.Max(BackoffFloorMs, durationMs * 12);
+    internal static bool IsSweepTick(int tickCount) => tickCount > 0 && tickCount % SweepEveryTicks == 0;
     public void Pause(int ms) => _pauseUntil = Environment.TickCount64 + ms;
 
     public SnapshotCache(Config cfg, WinEvents events)
@@ -85,8 +90,9 @@ internal sealed class SnapshotCache
         {
             lock (_lock) if (_map.ContainsKey(fg)) return;
         }
-        Request(fg, "tick");
-        if (++_tickCount % 7 == 0) Sweep(fg);   // about every 20 s
+        // every 6th tick (about every 2 minutes) sweeps another window instead of capturing the foreground one: both would race for the single flight
+        if (IsSweepTick(++_tickCount)) Sweep(fg);
+        else Request(fg, "tick");
     }
 
     /// <summary>
@@ -141,7 +147,7 @@ internal sealed class SnapshotCache
                     var img = CaptureCore(hwnd, reason);
                     sw.Stop();
                     // the more a capture costs, the longer we leave the app alone afterwards
-                    _nextAllowed = Environment.TickCount64 + Math.Max(PeriodMs, (long)(sw.ElapsedMilliseconds * 12));
+                    _nextAllowed = Environment.TickCount64 + BackoffMs(sw.ElapsedMilliseconds);
                     if (img != null)
                     {
                         lock (_lock) { _map[hwnd] = img; _when[hwnd] = Environment.TickCount64; Prune(); }
@@ -309,11 +315,29 @@ internal sealed class SnapshotCache
     void Prune()
     {
         foreach (var dead in _map.Keys.Where(h => !Native.IsWindow(h)).ToList()) { _map.Remove(dead); _when.Remove(dead); }
-        while (_map.Count > MaxEntries)
+        var entries = _map.Select(kv => (kv.Key, (long)kv.Value.PixelWidth * kv.Value.PixelHeight * ((kv.Value.Format.BitsPerPixel + 7) / 8), _when.TryGetValue(kv.Key, out var w) ? w : 0L, Native.IsIconic(kv.Key))).ToList();
+        foreach (var h in SnapshotBudget.ToDrop(entries, MaxBytes, MaxEntries)) { _map.Remove(h); _when.Remove(h); }
+    }
+}
+
+/// <summary>Which cached images to drop so the cache fits the entry and byte limits.</summary>
+internal static class SnapshotBudget
+{
+    /// <summary>Oldest first (ties: lower key first) until both limits hold. Entries with keep (minimized windows: they cannot be recaptured) go only
+    /// when no other entry is left. The newest entry overall is never dropped, even if it alone is over the cap.</summary>
+    public static IReadOnlyList<IntPtr> ToDrop(IReadOnlyList<(IntPtr key, long bytes, long when, bool keep)> entries, long maxBytes, int maxEntries)
+    {
+        var drop = new List<IntPtr>();
+        long total = 0;
+        foreach (var e in entries) total += e.bytes;
+        int count = entries.Count;
+        var newest = entries.OrderBy(x => x.when).ThenBy(x => x.key.ToInt64()).LastOrDefault();
+        foreach (var e in entries.OrderBy(x => x.keep).ThenBy(x => x.when).ThenBy(x => x.key.ToInt64()))
         {
-            var oldest = _when.OrderBy(kv => kv.Value).Select(kv => kv.Key).FirstOrDefault(_map.ContainsKey);
-            if (oldest == IntPtr.Zero) oldest = _map.Keys.First();
-            _map.Remove(oldest); _when.Remove(oldest);
+            if (count <= 1 || (count <= maxEntries && total <= maxBytes)) break;
+            if (e.key == newest.key) continue;
+            drop.Add(e.key); total -= e.bytes; count--;
         }
+        return drop;
     }
 }
